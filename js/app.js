@@ -1,4 +1,5 @@
-import { api } from "./api.js";
+import { api, resetApiSession } from "./api.js";
+import { createMilestoneViews } from "./milestone2.js";
 import { CONFIG } from "./config.js";
 import { UI_MESSAGES } from "./messages.js";
 
@@ -10,6 +11,8 @@ const state = {
   adminPage: 1,
   adminLimit: 10,
   adminTotal: 0,
+  sessionVersion: 0,
+  adminRequest: 0,
 };
 
 // DOM Elements
@@ -81,6 +84,22 @@ const elements = {
   adminTotalInfo: document.getElementById("admin-total-info"),
 };
 
+const milestone = createMilestoneViews({
+  api,
+  onOpenAnalysis: (analysis) => {
+    setView("triage");
+    renderTriageResult(analysis);
+    elements.triageResultsContainer.scrollIntoView({ behavior: "smooth" });
+  },
+  onAnalysisDeleted: () => showAlert(elements.triageAlert, UI_MESSAGES.history.deleted, "success"),
+  onSessionExpired: () => {
+    state.user = null;
+    updateAuthUI();
+    setView("auth");
+    showAlert(elements.authAlert, UI_MESSAGES.auth.sessionExpired);
+  },
+});
+
 // Utilities
 function showAlert(element, message, type = "error") {
   if (!element) return;
@@ -108,6 +127,7 @@ function setView(viewName) {
   elements.viewAuth.classList.add("hidden");
   elements.viewTriage.classList.add("hidden");
   elements.viewAdmin.classList.add("hidden");
+  milestone.showView(viewName);
 
   elements.navTriageBtn.classList.remove("text-indigo-600", "border-indigo-600");
   elements.navAdminBtn.classList.remove("text-indigo-600", "border-indigo-600");
@@ -126,6 +146,23 @@ function setView(viewName) {
 
 // Auth State Rendering
 function updateAuthUI() {
+  resetApiSession();
+  state.sessionVersion += 1;
+  state.adminPage = 1;
+  state.adminTotal = 0;
+  state.adminRequest += 1;
+  elements.adminUsersTableBody.replaceChildren();
+  elements.triageResultsContainer.classList.add("hidden");
+  elements.authPassword.value = "";
+  elements.triageBody.value = "";
+  elements.triageSubject.value = "";
+  elements.triageSenderName.value = "";
+  elements.triageSenderAddress.value = "";
+  hideAlert(elements.triageAlert);
+  hideAlert(elements.adminAlert);
+  hideAlert(document.getElementById("logout-alert"));
+  milestone.setUser(state.user);
+  updateCharCount();
   if (state.user) {
     elements.navUserBadge.classList.remove("hidden");
     elements.navUserEmail.textContent = state.user.email;
@@ -151,12 +188,15 @@ function updateAuthUI() {
 
 // Authentication Handlers
 async function checkCurrentSession() {
+  const version = state.sessionVersion;
   try {
     const data = await api.getProfile();
+    if (version !== state.sessionVersion) return;
     state.user = data.user;
     updateAuthUI();
     setView("triage");
   } catch {
+    if (version !== state.sessionVersion) return;
     state.user = null;
     updateAuthUI();
     setView("auth");
@@ -176,13 +216,18 @@ async function handleAuthSubmit(e) {
   }
 
   elements.authSubmitBtn.disabled = true;
-  elements.authSubmitBtn.textContent = "Processing...";
+  if ((state.authMode === "register" && password.length < 8) || new TextEncoder().encode(password).length > 72) {
+    elements.authSubmitBtn.disabled = false;
+    showAlert(elements.authAlert, UI_MESSAGES.auth.passwordLength);
+    return;
+  }
+  elements.authSubmitBtn.textContent = UI_MESSAGES.common.processing;
 
   try {
     if (state.authMode === "register") {
       await api.register({ email, password });
-      showAlert(elements.authAlert, UI_MESSAGES.auth.registerSuccess, "success");
       setAuthMode("login");
+      showAlert(elements.authAlert, UI_MESSAGES.auth.registerSuccess, "success");
       elements.authEmail.value = email;
       elements.authPassword.value = "";
     } else {
@@ -190,7 +235,7 @@ async function handleAuthSubmit(e) {
       state.user = data.user;
       updateAuthUI();
       setView("triage");
-      showAlert(elements.triageAlert, `Welcome, ${state.user.email}!`, "success");
+      showAlert(elements.triageAlert, UI_MESSAGES.auth.welcome(state.user.email), "success");
     }
   } catch (err) {
     showAlert(elements.authAlert, err.message, "error");
@@ -205,6 +250,8 @@ async function handleAuthSubmit(e) {
 
 function setAuthMode(mode) {
   state.authMode = mode;
+  elements.authPassword.minLength = mode === "register" ? 8 : 1;
+  elements.authPassword.autocomplete = mode === "register" ? "new-password" : "current-password";
   hideAlert(elements.authAlert);
 
   if (mode === "login") {
@@ -228,7 +275,7 @@ async function handleTriageSubmit(e) {
   hideAlert(elements.triageAlert);
 
   if (!state.user) {
-    showAlert(elements.triageAlert, "Please sign in to analyze emails.", "error");
+    showAlert(elements.triageAlert, UI_MESSAGES.triage.signInRequired, "error");
     setView("auth");
     return;
   }
@@ -243,6 +290,16 @@ async function handleTriageSubmit(e) {
     showAlert(elements.triageAlert, UI_MESSAGES.errors.requiredFields, "error");
     return;
   }
+
+  if (subject.length > 500 || senderName.length > 200 || senderAddress.length > 254 || body.length > 20000) {
+    showAlert(elements.triageAlert, UI_MESSAGES.triage.inputTooLong);
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderAddress)) {
+    showAlert(elements.triageAlert, UI_MESSAGES.errors.invalidEmail);
+    return;
+  }
+  const version = state.sessionVersion;
 
   elements.triageSubmitBtn.disabled = true;
   elements.triageSubmitBtn.innerHTML = `
@@ -259,11 +316,13 @@ async function handleTriageSubmit(e) {
       body,
       mode,
     });
+    if (version !== state.sessionVersion) return;
     renderTriageResult(result);
-    showAlert(elements.triageAlert, "Analysis completed and saved to database.", "success");
+    showAlert(elements.triageAlert, result.status === "completed" ? UI_MESSAGES.triage.saved : UI_MESSAGES.triage.incomplete,
+      result.status === "completed" ? "success" : "info");
     elements.triageResultsContainer.scrollIntoView({ behavior: "smooth" });
   } catch (err) {
-    showAlert(elements.triageAlert, err.message, "error");
+    if (version === state.sessionVersion) showAlert(elements.triageAlert, err.message || UI_MESSAGES.errors.network, "error");
   } finally {
     elements.triageSubmitBtn.disabled = false;
     elements.triageSubmitBtn.textContent = UI_MESSAGES.triage.submitBtn;
@@ -271,20 +330,21 @@ async function handleTriageSubmit(e) {
 }
 
 function renderTriageResult(data) {
+  milestone.showAnalysis(data);
   elements.triageResultsContainer.classList.remove("hidden");
 
   // Overall Verdict Badge
   const classification = data.classification || "unclear";
   if (classification === "phishing") {
-    elements.resultVerdictBadge.textContent = "PHISHING DETECTED";
+    elements.resultVerdictBadge.textContent = UI_MESSAGES.triage.verdicts.phishing;
     elements.resultVerdictBadge.className =
       "px-3 py-1.5 rounded-full text-sm font-bold bg-red-100 text-red-800 border border-red-300";
   } else if (classification === "likely_legitimate") {
-    elements.resultVerdictBadge.textContent = "LIKELY LEGITIMATE";
+    elements.resultVerdictBadge.textContent = UI_MESSAGES.triage.verdicts.likely_legitimate;
     elements.resultVerdictBadge.className =
       "px-3 py-1.5 rounded-full text-sm font-bold bg-emerald-100 text-emerald-800 border border-emerald-300";
   } else {
-    elements.resultVerdictBadge.textContent = "UNCLEAR / SUSPICIOUS";
+    elements.resultVerdictBadge.textContent = UI_MESSAGES.triage.verdicts.unclear;
     elements.resultVerdictBadge.className =
       "px-3 py-1.5 rounded-full text-sm font-bold bg-amber-100 text-amber-800 border border-amber-300";
   }
@@ -298,7 +358,7 @@ function renderTriageResult(data) {
   elements.resultReasonCodes.innerHTML = "";
   const codes = data.reasonCodes || [];
   if (codes.length === 0) {
-    elements.resultReasonCodes.textContent = "None";
+    elements.resultReasonCodes.textContent = UI_MESSAGES.common.none;
   } else {
     for (const code of codes) {
       const badge = document.createElement("span");
@@ -311,14 +371,14 @@ function renderTriageResult(data) {
   // Gemini Card
   const gemini = data.gemini || {};
   elements.geminiExplanation.textContent =
-    gemini.explanation || "(No explanation available or provider failed)";
+    gemini.error?.message || gemini.explanation || UI_MESSAGES.triage.noExplanation;
 
   elements.geminiIndicatorsContainer.innerHTML = "";
   const indicators = gemini.indicators || [];
   if (indicators.length === 0) {
     const emptySpan = document.createElement("span");
     emptySpan.className = "text-xs text-slate-400 italic";
-    emptySpan.textContent = "No specific threat indicators flagged.";
+    emptySpan.textContent = UI_MESSAGES.triage.noIndicators;
     elements.geminiIndicatorsContainer.appendChild(emptySpan);
   } else {
     for (const ind of indicators) {
@@ -330,7 +390,7 @@ function renderTriageResult(data) {
   }
 
   const durationStr = gemini.durationMs ? `${gemini.durationMs}ms` : "N/A";
-  elements.geminiModelMeta.textContent = `Model: ${gemini.modelId || "Gemini"} | Latency: ${durationStr}`;
+  elements.geminiModelMeta.textContent = UI_MESSAGES.triage.metadata(gemini.modelId || "Gemini", durationStr);
 
   // Jev Card
   const jev = data.jev || {};
@@ -340,16 +400,20 @@ function renderTriageResult(data) {
   const pUnclear = Math.round((probs.unclear || 0) * 100);
 
   elements.jevPhishingBar.style.width = `${pPhishing}%`;
-  elements.jevPhishingText.textContent = `${pPhishing}%`;
+  elements.jevPhishingText.textContent = jev.probabilities ? `${pPhishing}%` : UI_MESSAGES.triage.probabilityUnavailable;
 
   elements.jevLegitBar.style.width = `${pLegit}%`;
-  elements.jevLegitText.textContent = `${pLegit}%`;
+  elements.jevLegitText.textContent = jev.probabilities ? `${pLegit}%` : UI_MESSAGES.triage.probabilityUnavailable;
 
   elements.jevUnclearBar.style.width = `${pUnclear}%`;
-  elements.jevUnclearText.textContent = `${pUnclear}%`;
+  elements.jevUnclearText.textContent = jev.probabilities ? `${pUnclear}%` : UI_MESSAGES.triage.probabilityUnavailable;
 
   const jevDuration = jev.durationMs ? `${jev.durationMs}ms` : "N/A";
-  elements.jevModelMeta.textContent = `Model: ${jev.modelId || "Jev System One"} | Latency: ${jevDuration}`;
+  const jevConfidence = typeof jev.confidence === "number"
+    ? `${Math.round(jev.confidence * 100)}%` : UI_MESSAGES.triage.probabilityUnavailable;
+  elements.jevModelMeta.textContent = jev.error
+    ? `${UI_MESSAGES.triage.jevUnavailable}: ${jev.error.message}`
+    : UI_MESSAGES.triage.jevMetadata(jev.modelId || "Jev System One", jevDuration, jevConfidence);
 }
 
 // Sample Email Loaders
@@ -395,23 +459,30 @@ Calvin`;
 
 function updateCharCount() {
   const len = elements.triageBody.value.length;
-  elements.triageCharCount.textContent = `${len.toLocaleString()} / 20,000 characters`;
+  elements.triageCharCount.textContent = UI_MESSAGES.triage.characters(len);
 }
 
 // Admin Handlers
 async function loadAdminUsers(page = 1) {
-  state.adminPage = page;
+  if (state.user?.role !== "admin") return;
+  const version = state.sessionVersion;
+  const request = ++state.adminRequest;
+  const current = () => version === state.sessionVersion && request === state.adminRequest;
   hideAlert(elements.adminAlert);
-  elements.adminUsersTableBody.innerHTML = `<tr><td colspan="4" class="p-4 text-center text-slate-500">Loading users...</td></tr>`;
+  elements.adminUsersTableBody.replaceChildren();
+  elements.adminPrevBtn.disabled = elements.adminNextBtn.disabled = true;
+  showAlert(elements.adminAlert, UI_MESSAGES.admin.loading, "info");
 
   try {
     const data = await api.getAdminUsers(page, state.adminLimit);
+    if (!current()) return;
+    state.adminPage = page;
     state.adminTotal = data.total;
+    hideAlert(elements.adminAlert);
 
     elements.adminUsersTableBody.innerHTML = "";
     if (data.items.length === 0) {
-      elements.adminUsersTableBody.innerHTML = `<tr><td colspan="4" class="p-4 text-center text-slate-500">No registered users found.</td></tr>`;
-      return;
+      showAlert(elements.adminAlert, UI_MESSAGES.admin.empty, "info");
     }
 
     for (const user of data.items) {
@@ -451,30 +522,41 @@ async function loadAdminUsers(page = 1) {
     }
 
     const maxPage = Math.max(1, Math.ceil(data.total / state.adminLimit));
-    elements.adminPageInfo.textContent = `Page ${page} of ${maxPage}`;
-    elements.adminTotalInfo.textContent = `Total registered users: ${data.total}`;
+    elements.adminPageInfo.textContent = UI_MESSAGES.common.page(page, maxPage);
+    elements.adminTotalInfo.textContent = UI_MESSAGES.admin.pagination.totalCount(data.total);
     elements.adminPrevBtn.disabled = page <= 1;
     elements.adminNextBtn.disabled = page >= maxPage;
   } catch (err) {
-    showAlert(elements.adminAlert, err.message, "error");
-    elements.adminUsersTableBody.innerHTML = `<tr><td colspan="4" class="p-4 text-center text-red-500">Access Denied: ${err.message}</td></tr>`;
+    if (current()) {
+      showAlert(elements.adminAlert, err.message || UI_MESSAGES.errors.network, "error");
+      elements.adminPrevBtn.disabled = state.adminPage <= 1;
+      elements.adminNextBtn.disabled = state.adminPage >= Math.max(1, Math.ceil(state.adminTotal / state.adminLimit));
+    }
   }
 }
 
 // Event Listeners Initialization
 function initEventListeners() {
+  elements.triageMode.querySelector('[value="sequential"]').textContent = UI_MESSAGES.triage.modeSequential;
+  document.getElementById("nav-history-btn").addEventListener("click", () => setView("history"));
   // Navigation
   elements.navTriageBtn.addEventListener("click", () => setView("triage"));
   elements.navAdminBtn.addEventListener("click", () => setView("admin"));
   elements.navAuthBtn.addEventListener("click", () => setView("auth"));
   elements.navLogoutBtn.addEventListener("click", async () => {
+    elements.navLogoutBtn.disabled = true;
     try {
       await api.logout();
-    } finally {
       state.user = null;
       updateAuthUI();
       setView("auth");
       showAlert(elements.authAlert, UI_MESSAGES.auth.logoutSuccess, "success");
+    } catch (err) {
+      const alert = state.activeTab === "admin" ? elements.adminAlert :
+        state.activeTab === "history" ? document.getElementById("logout-alert") : elements.triageAlert;
+      showAlert(alert, err.message || UI_MESSAGES.errors.network);
+    } finally {
+      elements.navLogoutBtn.disabled = false;
     }
   });
 
